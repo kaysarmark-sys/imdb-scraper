@@ -29,7 +29,7 @@ def prevent_shared_caching():
 
 # NuTV's typeahead verifies IMDb's content flags before returning any title.
 
-CATALOG_TYPES = {"movie", "tvMovie", "tvSeries", "tvMiniSeries"}
+CATALOG_TYPES = {"short", "tvShort", "movie", "tvMovie", "tvSeries", "tvMiniSeries"}
 CATALOG_FIELDS = queries.TITLE_CARD.replace("genres(limit: 3)", "genres") + """
 fragment CatalogCard on Title {
   ...TitleCard
@@ -47,7 +47,7 @@ def catalog_card(node):
     if parsers._dig(node, "certificate", "rating") in ("XXX", "X", "TV-X"):
         return None
     card = parsers._title_card(node)
-    if not card or {"Adult", "Short"}.intersection(card["genres"]):
+    if not card or "Adult" in card["genres"]:
         return None
     return card
 
@@ -79,7 +79,7 @@ def catalog_search(query, country, cursor=None, kind=None):
         parts = re.findall(r"[^\W_]+", (item.get("title") or item.get("name") or "").casefold())
         return all(any(part.startswith(word) for part in parts) for word in words)
 
-    types = queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))
+    types = queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))     if kind == "movie":         types = [*types, "short", "tvShort"]
     suggestions = [] if cursor else [item for item in routes.autocomplete(query, country)["results"] if matches(item)]
     people = [item for item in suggestions if item["type"] == "person"]
     ids = [item["id"] for item in suggestions if item["type"] in types]
