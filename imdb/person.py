@@ -17,6 +17,12 @@ from imdb import parsers, queries  # noqa: E402
 from imdb import fetch  # noqa: E402  (module import so tests can monkeypatch)
 
 
+PERSON_WITH_ARTWORK = queries.PERSON_DETAILS.replace(
+    "title { id titleText { text } titleType { id text } releaseYear { year } }",
+    "title { ...TitleCard }",
+)
+
+
 def get_person_details(person_id, country=None):
     """Consolidated details for one person.
 
@@ -25,11 +31,16 @@ def get_person_details(person_id, country=None):
     person_id = queries.normalize_person_id(person_id)
     country = queries.normalize_country(country)
 
-    data = fetch.fetch_graphql(queries.PERSON_DETAILS, {"id": person_id},
+    data = fetch.fetch_graphql(PERSON_WITH_ARTWORK, {"id": person_id},
                                country=country)
     result = parsers.parse_person(data)
     if result is None:
         raise fetch.ImdbNotFound(f"person not found: {person_id}")
+    credits = parsers._dig(data, "name", "credits", "edges", default=[])
+    for credit, edge in zip(result["filmography"]["credits"], credits):
+        card = parsers._title_card(parsers._dig(edge, "node", "title"))
+        if card:
+            credit.update(card)
     result["country"] = country
     return result
 
