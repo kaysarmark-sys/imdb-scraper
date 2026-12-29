@@ -79,7 +79,7 @@ def catalog_search(query, country, cursor=None, kind=None):
         parts = re.findall(r"[^\W_]+", (item.get("title") or item.get("name") or "").casefold())
         return all(any(part.startswith(word) for part in parts) for word in words)
 
-    types = queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))     if kind == "movie":         types = [*types, "short", "tvShort"]
+    types = [*queries.TITLE_TYPE_IDS["movie"], "short", "tvShort"] if kind == "movie" else queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))
     suggestions = [] if cursor else [item for item in routes.autocomplete(query, country)["results"] if matches(item)]
     people = [item for item in suggestions if item["type"] == "person"]
     ids = [item["id"] for item in suggestions if item["type"] in types]
