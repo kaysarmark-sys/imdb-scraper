@@ -69,6 +69,29 @@ def chart_matches(country, matches):
     return [card for card in cached[1] if matches(card)]
 
 
+def person_works(person_id, country, types, after=None):
+    data = fetch.fetch_graphql(CATALOG_FIELDS + """
+        query PersonWorks($id: ID!, $after: ID) {
+          name(id: $id) {
+            knownFor(first: 8) { edges { node { title { ...CatalogCard } } } }
+            credits(first: 100, after: $after, filter: { categories: ["actor", "actress", "director", "writer", "producer"] }) {
+              pageInfo { hasNextPage endCursor }
+              edges { node { title { ...CatalogCard } } }
+            }
+          }
+        }""", {"id": queries.normalize_person_id(person_id), "after": after}, country=country)
+    person = data.get("name") or {}
+    credits = person.get("credits") or {}
+    edges = [] if after else person.get("knownFor", {}).get("edges", [])
+    works = {}
+    for edge in edges + credits.get("edges", []):
+        card = catalog_card(parsers._dig(edge, "node", "title"))
+        if card and card["image"] and card["type"] in types:
+            works[card["id"]] = card
+    cursor = parsers._pagination(credits)["next_cursor"]
+    return list(works.values()), f"person:{person_id}:{cursor}" if cursor and cursor != after else None
+
+
 def catalog_search(query, country, cursor=None, kind=None):
     country = queries.normalize_country(country)
     words = re.findall(r"[^\W_]+", query.casefold())
@@ -80,27 +103,21 @@ def catalog_search(query, country, cursor=None, kind=None):
         return all(any(part.startswith(word) for part in parts) for word in words)
 
     types = [*queries.TITLE_TYPE_IDS["movie"], "short", "tvShort"] if kind == "movie" else queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))
+    if cursor and cursor.startswith("person:"):
+        _, person_id, after = cursor.split(":", 2)
+        works, next_cursor = person_works(person_id, country, types, after)
+        return {"results": works, "people": [], "known_for": [], "next_cursor": next_cursor}
     suggestions = [] if cursor else [item for item in routes.autocomplete(query, country)["results"] if matches(item)]
     people = [item for item in suggestions if item["type"] == "person"]
     ids = [item["id"] for item in suggestions if item["type"] in types]
-    names = [p["id"] for p in people if p["name"].casefold() == query.casefold()]
     cards = []
-    works = []
-    if ids or names:
+    if ids:
         data = fetch.fetch_graphql(CATALOG_FIELDS + """
-            query SuggestedTitles($ids: [ID!]!, $names: [ID!]!, $hasTitles: Boolean!, $hasNames: Boolean!) {
-              titles(ids: $ids) @include(if: $hasTitles) { ...CatalogCard }
-              names(ids: $names) @include(if: $hasNames) {
-                knownFor(first: 8) { edges { node { title { ...CatalogCard } } } }
-              }
-            }""", {"ids": ids, "names": names, "hasTitles": bool(ids), "hasNames": bool(names)}, country=country)
+            query SuggestedTitles($ids: [ID!]!) {
+              titles(ids: $ids) { ...CatalogCard }
+            }""", {"ids": ids}, country=country)
         by_id = {node["id"]: catalog_card(node) for node in data.get("titles", []) if node}
         cards = [by_id[key] for key in ids if by_id.get(key)]
-        for person in data.get("names", []):
-            for edge in parsers._dig(person, "knownFor", "edges", default=[]):
-                card = catalog_card(parsers._dig(edge, "node", "title"))
-                if card:
-                    works.append(card)
     constraints = {
         "titleTextConstraint": {"searchTerm": query},
         "titleTypeConstraint": {"anyTitleTypeIds": types},
@@ -130,6 +147,18 @@ def catalog_search(query, country, cursor=None, kind=None):
         rating = card["rating"] or {}
         return (card["title"].casefold() == query.casefold(), rating.get("value") or 0, rating.get("vote_count") or 0)
 
+    works = []
+    if people and len(query) >= 3 and not any(card["title"].casefold() == query.casefold() for card in matches_found.values()):
+        person = next((p for p in people if p["name"].casefold() == query.casefold()), None)
+        if not person and (not matches_found or " " in query):
+            person = next((p for p in people if p["name"].casefold().startswith(query.casefold())), people[0])
+        if person:
+            try:
+                works, next_cursor = person_works(person["id"], country, types)
+            except fetch.ImdbUpstreamError:
+                works, next_cursor = [], None
+            return {"results": sorted(matches_found.values(), key=rank, reverse=True), "people": people,
+                    "known_for": works, "next_cursor": next_cursor}
     page = search["pageInfo"]
     return {"results": sorted(matches_found.values(), key=rank, reverse=True), "people": people,
             "known_for": works, "next_cursor": page["endCursor"] if page["hasNextPage"] else None}
