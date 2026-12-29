@@ -142,3 +142,62 @@ def search_catalog():
         return error
     return routes.call("nutv/search", lambda: catalog_search(
         query, routes.q("country"), routes.q("cursor"), routes.q("type")))
+
+
+VIDEO_FIELDS = """
+fragment NuTvVideo on Video {
+  id
+  name { value }
+  contentType { id }
+  runtime { value }
+  thumbnail { url }
+  playbackURLs { videoMimeType videoDefinition url }
+}
+query NuTvVideos($id: ID!) {
+  title(id: $id) {
+    id
+    latestTrailer { ...NuTvVideo }
+    primaryVideos(first: 100) { edges { node { ...NuTvVideo } } }
+  }
+}
+"""
+
+
+def title_videos(title_id, country):
+    title_id = queries.normalize_title_id(title_id)
+    data = fetch.fetch_graphql(VIDEO_FIELDS, {"id": title_id}, country=queries.normalize_country(country))
+    title = data.get("title")
+    if not title:
+        raise fetch.ImdbNotFound()
+    videos = [title.get("latestTrailer")] + [edge["node"] for edge in title["primaryVideos"]["edges"]]
+    clips = {}
+    for video in videos:
+        if not video or video["id"] in clips:
+            continue
+        kind = (parsers._dig(video, "contentType", "id") or "").split(".")[-1]
+        name = parsers._dig(video, "name", "value") or ""
+        if kind in ("featurette", "interview", "behindthescenes") or re.search(
+                r"behind[ -]the[ -]scenes|\binterviews?\b|\bfeaturette\b", name, re.I):
+            kind = "bonus"
+        elif kind not in ("trailer", "promotional", "clip"):
+            continue
+        sources = video.get("playbackURLs") or []
+        stream = next((item for definition in ("DEF_1080p", "DEF_720p", "DEF_AUTO", "DEF_480p", "DEF_SD")
+                       for item in sources if item["videoDefinition"] == definition and item.get("url")
+                       and item["videoMimeType"] in ("MP4", "M3U8")), None)
+        if stream:
+            clips[video["id"]] = {
+                "id": video["id"], "title": name, "kind": kind,
+                "duration_seconds": parsers._dig(video, "runtime", "value"),
+                "thumbnail": parsers._dig(video, "thumbnail", "url"),
+                "url": stream["url"], "format": stream["videoMimeType"].lower(),
+            }
+    return {"id": title_id, "videos": list(clips.values())}
+
+
+@app.get("/title/videos")
+def videos_route():
+    title, error = routes.required("title_id")
+    if error:
+        return error
+    return routes.call("title/videos", lambda: title_videos(title, routes.q("country")))
