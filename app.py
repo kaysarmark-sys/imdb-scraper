@@ -2,6 +2,7 @@
 import hmac
 import os
 import re
+import time
 
 import bottle
 import routes
@@ -51,7 +52,24 @@ def catalog_card(node):
     return card
 
 
-def catalog_search(query, country):
+_charts = {}
+
+
+def chart_matches(country, matches):
+    cached = _charts.get(country)
+    if not cached or cached[0] < time.monotonic():
+        data = fetch.fetch_graphql(CATALOG_FIELDS + """
+            query CatalogCharts {
+              movies: chartTitles(first: 250, chart: {chartType: TOP_RATED_MOVIES}) { edges { node { ...CatalogCard } } }
+              shows: chartTitles(first: 250, chart: {chartType: TOP_RATED_TV_SHOWS}) { edges { node { ...CatalogCard } } }
+            }""", {}, country=country)
+        cards = [catalog_card(edge["node"]) for chart in data.values() for edge in chart["edges"]]
+        cached = (time.monotonic() + 1800, [card for card in cards if card])
+        _charts[country] = cached
+    return [card for card in cached[1] if matches(card)]
+
+
+def catalog_search(query, country, cursor=None, kind=None):
     country = queries.normalize_country(country)
     words = re.findall(r"[^\W_]+", query.casefold())
     if not words:
@@ -61,9 +79,10 @@ def catalog_search(query, country):
         parts = re.findall(r"[^\W_]+", (item.get("title") or item.get("name") or "").casefold())
         return all(any(part.startswith(word) for part in parts) for word in words)
 
-    suggestions = [item for item in routes.autocomplete(query, country)["results"] if matches(item)]
+    types = queries.TITLE_TYPE_IDS.get(kind, sorted(CATALOG_TYPES))
+    suggestions = [] if cursor else [item for item in routes.autocomplete(query, country)["results"] if matches(item)]
     people = [item for item in suggestions if item["type"] == "person"]
-    ids = [item["id"] for item in suggestions if item["type"] in CATALOG_TYPES]
+    ids = [item["id"] for item in suggestions if item["type"] in types]
     names = [p["id"] for p in people if p["name"].casefold() == query.casefold()]
     cards = []
     works = []
@@ -82,21 +101,38 @@ def catalog_search(query, country):
                 card = catalog_card(parsers._dig(edge, "node", "title"))
                 if card:
                     works.append(card)
-    if not cards and not people:
-        constraints = {
-            "titleTextConstraint": {"searchTerm": query},
-            "titleTypeConstraint": {"anyTitleTypeIds": sorted(CATALOG_TYPES)},
-        }
-        data = fetch.fetch_graphql(CATALOG_FIELDS + """
-            query CatalogSearch($constraints: AdvancedTitleSearchConstraints!) {
-              advancedTitleSearch(first: 50, constraints: $constraints) {
-                edges { node { title { ...CatalogCard } } }
-              }
-            }""", {"constraints": constraints}, country=country)
-        cards = [catalog_card(edge["node"]["title"]) for edge in data["advancedTitleSearch"]["edges"]]
-    matches_found = [card for card in cards if card and matches(card)]
-    matches_found.sort(key=lambda card: card["title"].casefold() != query.casefold())
-    return {"results": matches_found, "people": people, "known_for": works}
+    constraints = {
+        "titleTextConstraint": {"searchTerm": query},
+        "titleTypeConstraint": {"anyTitleTypeIds": types},
+    }
+    if len(query) <= 4:
+        minimum = 1000 if len(query) <= 2 else 100
+        constraints["userRatingsConstraint"] = {"ratingsCountRange": {"min": minimum}}
+    variables = {"constraints": constraints, "sort": queries.SEARCH_SORTS["rating"], "after": cursor}
+    data = fetch.fetch_graphql(CATALOG_FIELDS + """
+        query CatalogSearch($constraints: AdvancedTitleSearchConstraints!, $sort: AdvancedTitleSearchSort, $after: String) {
+          advancedTitleSearch(first: 50, constraints: $constraints, sort: $sort, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            edges { node { title { ...CatalogCard } } }
+          }
+        }""", variables, country=country)
+    search = data["advancedTitleSearch"]
+    cards.extend(catalog_card(edge["node"]["title"]) for edge in search["edges"])
+    if not cursor and len(query) <= 4:
+        try:
+            cards.extend(chart_matches(country, matches))
+        except fetch.ImdbUpstreamError:
+            pass
+    matches_found = {card["id"]: card for card in cards if card and card["image"] and matches(card)
+                     and card["type"] in types}
+
+    def rank(card):
+        rating = card["rating"] or {}
+        return (card["title"].casefold() == query.casefold(), rating.get("value") or 0, rating.get("vote_count") or 0)
+
+    page = search["pageInfo"]
+    return {"results": sorted(matches_found.values(), key=rank, reverse=True), "people": people,
+            "known_for": works, "next_cursor": page["endCursor"] if page["hasNextPage"] else None}
 
 
 @app.get("/nutv/search")
@@ -104,4 +140,5 @@ def search_catalog():
     query, error = routes.required("query")
     if error:
         return error
-    return routes.call("nutv/search", lambda: catalog_search(query, routes.q("country")))
+    return routes.call("nutv/search", lambda: catalog_search(
+        query, routes.q("country"), routes.q("cursor"), routes.q("type")))
