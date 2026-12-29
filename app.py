@@ -169,7 +169,9 @@ def title_videos(title_id, country):
     title = data.get("title")
     if not title:
         raise fetch.ImdbNotFound()
-    videos = [title.get("latestTrailer")] + [edge["node"] for edge in title["primaryVideos"]["edges"]]
+    primary = [edge["node"] for edge in title["primaryVideos"]["edges"] if edge.get("node")]
+    featured = primary[0]["id"] if primary else None
+    videos = primary + [title.get("latestTrailer")]
     clips = {}
     for video in videos:
         if not video or video["id"] in clips:
@@ -192,7 +194,7 @@ def title_videos(title_id, country):
                 "thumbnail": parsers._dig(video, "thumbnail", "url"),
                 "url": stream["url"], "format": stream["videoMimeType"].lower(),
             }
-    return {"id": title_id, "videos": list(clips.values())}
+    return {"id": title_id, "featured_id": featured, "videos": list(clips.values())}
 
 
 @app.get("/title/videos")
