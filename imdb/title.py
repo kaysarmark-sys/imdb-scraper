@@ -29,6 +29,22 @@ EPISODES_PAGE_SIZE = 50
 MAX_SEASON = 1000
 
 
+# Keep the upstream query intact for other tools that use its original schema.
+DETAILS_WITH_OFFERS = queries.TITLE_DETAILS.replace(
+    "    productionBudget {",
+    """    watchOptionsByCategory {
+      categorizedWatchOptionsList {
+        categoryName { value }
+        watchOptions { provider { name { value } } }
+      }
+    }
+    companyCredits(first: 20) {
+      edges { node { company { companyText { text } } category { text } } }
+    }
+    productionBudget {""",
+)
+
+
 def get_title_details(title_id, country=None):
     """Consolidated one-call details for a movie/show.
 
@@ -37,11 +53,24 @@ def get_title_details(title_id, country=None):
     title_id = queries.normalize_title_id(title_id)
     country = queries.normalize_country(country)
 
-    data = fetch.fetch_graphql(queries.TITLE_DETAILS, {"id": title_id},
+    data = fetch.fetch_graphql(DETAILS_WITH_OFFERS, {"id": title_id},
                                country=country)
     result = parsers.parse_title_details(data)
     if result is None:
         raise fetch.ImdbNotFound(f"title not found: {title_id}")
+    node = data["title"]
+    groups = (node.get("watchOptionsByCategory") or {}).get("categorizedWatchOptionsList") or []
+    result["watch_options"] = [
+        {"category": group["categoryName"]["value"], "provider": option["provider"]["name"]["value"]}
+        for group in groups for option in group.get("watchOptions") or []
+        if parsers._dig(option, "provider", "name", "value")
+    ]
+    companies = (node.get("companyCredits") or {}).get("edges") or []
+    result["studios"] = list(dict.fromkeys(
+        name for edge in companies
+        if parsers._dig(edge, "node", "category", "text") == "Production Companies"
+        for name in [parsers._dig(edge, "node", "company", "companyText", "text")] if name
+    ))
     result["country"] = country
     return result
 
