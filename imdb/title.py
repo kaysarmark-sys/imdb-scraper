@@ -32,7 +32,10 @@ MAX_SEASON = 1000
 # Keep the upstream query intact for other tools that use its original schema.
 DETAILS_WITH_OFFERS = queries.TITLE_DETAILS.replace(
     "    productionBudget {",
-    """    watchOptionsByCategory {
+    """    parentsGuide {
+      categories { category { text } severity { text } }
+    }
+    watchOptionsByCategory {
       categorizedWatchOptionsList {
         categoryName { value }
         watchOptions { provider { name { value } } }
@@ -59,6 +62,14 @@ def get_title_details(title_id, country=None):
     if result is None:
         raise fetch.ImdbNotFound(f"title not found: {title_id}")
     node = data["title"]
+    categories = (node.get("parentsGuide") or {}).get("categories") or []
+    result["parental_guide"] = [
+        {"category": category, "severity": severity}
+        for item in categories
+        for category in [parsers._dig(item, "category", "text")]
+        for severity in [parsers._dig(item, "severity", "text")]
+        if category and severity and severity.casefold() != "none"
+    ]
     groups = (node.get("watchOptionsByCategory") or {}).get("categorizedWatchOptionsList") or []
     result["watch_options"] = [
         {"category": group["categoryName"]["value"], "provider": option["provider"]["name"]["value"]}
